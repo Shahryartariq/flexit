@@ -2,39 +2,80 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { RealtimePostgresChangesPayload } from "@supabase/supabase-js";
 import { Avatar } from "./Avatar";
 import { isConfigured } from "@/lib/env";
-import { timeAgo } from "@/lib/format";
-import { friendlyError } from "@/lib/queries";
+import { count, timeAgo } from "@/lib/format";
+import { COMMENTS_PAGE, fetchComments, friendlyError } from "@/lib/queries";
 import { useSession } from "@/lib/session";
 import { supabaseBrowser } from "@/lib/supabase/browser";
 import { COMMENT_SELECT, type Comment } from "@/lib/types";
+import { useOnReturn } from "@/lib/use-on-return";
 import { commentSchema, firstIssue } from "@/lib/validation";
+
+/** Adds comments that aren't in the list yet and keeps it in reading order, oldest first. */
+function withComments(list: Comment[], more: Comment[]) {
+  const known = new Set(list.map((c) => c.id));
+  const added = more.filter((c) => !known.has(c.id));
+  if (!added.length) return list;
+  return [...list, ...added].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+}
 
 export function Comments({
   postId,
   postAuthorId,
+  total,
   initialComments,
   now,
 }: {
   postId: string;
   postAuthorId: string;
+  /** All comments on the flex; `initialComments` are only the latest ones. */
+  total: number;
   initialComments: Comment[];
   now: number;
 }) {
   const session = useSession();
   const pathname = usePathname();
   const [comments, setComments] = useState(initialComments);
+  const [hasOlder, setHasOlder] = useState(initialComments.length === COMMENTS_PAGE);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const userId = session.status === "signed-in" ? session.user.id : null;
 
+  // An unsent comment belongs to the person who typed it.
+  const [draftOwner, setDraftOwner] = useState(userId);
+  if (draftOwner !== userId) {
+    setDraftOwner(userId);
+    setDraft("");
+    setError(null);
+  }
+
+  /** Reads the latest comments again: some were missed, or deleted, while nobody was listening. */
+  async function catchUp() {
+    try {
+      const latest = await fetchComments(supabaseBrowser(), postId);
+      const full = latest.length === COMMENTS_PAGE;
+      const from = full ? Date.parse(latest[0].created_at) : -Infinity;
+      setComments((list) => withComments(latest, list.filter((c) => Date.parse(c.created_at) < from)));
+      if (!full) setHasOlder(false);
+    } catch {
+      // Still readable as it was.
+    }
+  }
+  const catchUpRef = useRef(catchUp);
+  useEffect(() => {
+    catchUpRef.current = catchUp;
+  });
+  useOnReturn(() => void catchUp());
+
   useEffect(() => {
     if (!isConfigured) return;
     const db = supabaseBrowser();
+    let joined = false;
     const channel = db
       .channel(`comments-${postId}-${Math.random().toString(36).slice(2)}`)
       .on(
@@ -49,8 +90,7 @@ export function Comments({
             .maybeSingle()
             .then(({ data }) => {
               if (!data) return;
-              const comment = data as unknown as Comment;
-              setComments((list) => (list.some((c) => c.id === comment.id) ? list : [...list, comment]));
+              setComments((list) => withComments(list, [data as unknown as Comment]));
             });
         },
       )
@@ -62,7 +102,11 @@ export function Comments({
           if (id) setComments((list) => list.filter((c) => c.id !== id));
         },
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status !== "SUBSCRIBED") return;
+        if (joined) void catchUpRef.current();
+        joined = true;
+      });
     return () => {
       void db.removeChannel(channel);
     };
@@ -70,6 +114,7 @@ export function Comments({
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (sending) return; // Enter submits even while the button is disabled.
     const parsed = commentSchema.safeParse(draft);
     if (!parsed.success) {
       setError(firstIssue(parsed.error));
@@ -87,10 +132,28 @@ export function Comments({
       setError(friendlyError(failure.message));
       return;
     }
-    const comment = data as unknown as Comment;
-    setComments((list) => (list.some((c) => c.id === comment.id) ? list : [...list, comment]));
+    setComments((list) => withComments(list, [data as unknown as Comment]));
     setDraft("");
   }
+
+  async function loadOlder() {
+    const oldest = comments[0];
+    if (!oldest) return;
+    setLoadingOlder(true);
+    setError(null);
+    try {
+      const older = await fetchComments(supabaseBrowser(), postId, oldest);
+      setComments((list) => withComments(list, older));
+      setHasOlder(older.length === COMMENTS_PAGE);
+    } catch (e) {
+      setError(friendlyError(e instanceof Error ? e.message : String(e)));
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
+
+  // With everything loaded the list is the count; otherwise trust the database's.
+  const shown = hasOlder ? Math.max(total, comments.length) : comments.length;
 
   async function remove(id: string) {
     const { error: failure } = await supabaseBrowser().from("comments").delete().eq("id", id);
@@ -101,9 +164,16 @@ export function Comments({
   return (
     <section id="comments" className="flex flex-1 flex-col border-t border-line" aria-labelledby="comments-title">
       <h2 id="comments-title" className="px-5 pt-4 text-sm font-semibold text-muted">
-        {comments.length === 0 ? "No comments yet" : `Comments · ${comments.length}`}
+        {shown === 0 ? "No comments yet" : `Comments · ${count(shown)}`}
       </h2>
       <ol className="flex max-h-[420px] flex-col gap-4 overflow-y-auto px-5 py-4" data-testid="comments">
+        {hasOlder && (
+          <li className="flex justify-center">
+            <button type="button" className="btn btn-ghost text-sm" onClick={() => void loadOlder()} disabled={loadingOlder}>
+              {loadingOlder ? "Loading…" : "Show older comments"}
+            </button>
+          </li>
+        )}
         {comments.map((comment) => (
           <li key={comment.id} className="flex gap-3">
             <Link href={`/u/${comment.author.username}`} className="shrink-0" tabIndex={-1} aria-hidden="true">
@@ -154,7 +224,8 @@ export function Comments({
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
+                // While composing (Japanese, Chinese…), Enter picks a word.
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   e.currentTarget.form?.requestSubmit();
                 }
