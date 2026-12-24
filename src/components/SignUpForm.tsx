@@ -4,18 +4,23 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { GitHubButton } from "./GitHubButton";
+import { PasswordField } from "./PasswordField";
+import { authMessage } from "@/lib/auth-errors";
 import { isConfigured } from "@/lib/env";
 import { safeNext } from "@/lib/next-path";
 import { supabaseBrowser } from "@/lib/supabase/browser";
+import { useOnLeave } from "@/lib/use-on-return";
 import { firstIssue, signUpSchema, usernameSchema } from "@/lib/validation";
 
-type Availability = "idle" | "checking" | "free" | "taken" | "invalid";
+type Availability = "idle" | "checking" | "free" | "taken" | "invalid" | "unknown";
+
+const EMPTY = { display_name: "", username: "", email: "", password: "" };
 
 export function SignUpForm() {
   const params = useSearchParams();
   const router = useRouter();
   const next = safeNext(params.get("next"));
-  const [form, setForm] = useState({ display_name: "", username: "", email: "", password: "" });
+  const [form, setForm] = useState(EMPTY);
   const [availability, setAvailability] = useState<{ name: string; state: Availability }>({
     name: "",
     state: "idle",
@@ -29,13 +34,29 @@ export function SignUpForm() {
   // Check the username while the person types (debounced).
   useEffect(() => {
     if (!username || !isConfigured || !usernameSchema.safeParse(username).success) return;
+    let active = true;
     const timer = setTimeout(async () => {
-      setAvailability({ name: username, state: "checking" });
-      const { data } = await supabaseBrowser().from("profiles").select("id").eq("username", username).maybeSingle();
-      setAvailability({ name: username, state: data ? "taken" : "free" });
+      const { data, error: failure } = await supabaseBrowser()
+        .from("profiles")
+        .select("id")
+        .eq("username", username)
+        .maybeSingle();
+      // An answer about an earlier name says nothing about this one.
+      if (active) setAvailability({ name: username, state: failure ? "unknown" : data ? "taken" : "free" });
     }, 350);
-    return () => clearTimeout(timer);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [username]);
+
+  // The page stays alive in the background: don't leave a password in it, or an old "Check your email".
+  useOnLeave(() => {
+    setForm((f) => (busy || checkEmail ? EMPTY : { ...f, password: "" }));
+    setBusy(false);
+    setCheckEmail(false);
+    setError(null);
+  });
 
   const usernameState: Availability = !username
     ? "idle"
@@ -51,6 +72,7 @@ export function SignUpForm() {
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (busy) return;
     const parsed = signUpSchema.safeParse(form);
     if (!parsed.success) {
       setError(firstIssue(parsed.error));
@@ -74,21 +96,16 @@ export function SignUpForm() {
         emailRedirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(next)}`,
       },
     });
-    setBusy(false);
     if (failure) {
-      setError(
-        /already registered|already exists/i.test(failure.message)
-          ? "There's already an account with that email. Sign in instead."
-          : /password/i.test(failure.message)
-            ? failure.message
-            : "Couldn't create your account. Please try again.",
-      );
+      setBusy(false);
+      setError(authMessage(failure, "Couldn't create your account. Please try again."));
       return;
     }
     if (data.session) {
       router.replace(next === "/" ? "/new" : next);
       router.refresh();
     } else {
+      setBusy(false);
       setCheckEmail(true);
     }
   }
@@ -110,6 +127,7 @@ export function SignUpForm() {
     free: "Nice, it's yours.",
     taken: "Taken. Try another.",
     invalid: "Use 3–20 lowercase letters, numbers or underscores.",
+    unknown: "Couldn't check if it's free. We'll check when you sign up.",
   }[usernameState];
 
   return (
@@ -146,18 +164,14 @@ export function SignUpForm() {
         Email
         <input className="field font-normal" type="email" autoComplete="email" value={form.email} onChange={update("email")} />
       </label>
-      <label className="flex flex-col gap-1.5 text-sm font-semibold">
-        Password
-        <input
-          className="field font-normal"
-          type="password"
-          autoComplete="new-password"
-          minLength={8}
-          value={form.password}
-          onChange={update("password")}
-        />
-        <span className="text-xs font-normal text-muted">At least 8 characters.</span>
-      </label>
+      <PasswordField
+        label="Password"
+        hint="At least 8 characters."
+        autoComplete="new-password"
+        minLength={8}
+        value={form.password}
+        onChange={update("password")}
+      />
       {error && (
         <p role="alert" className="text-sm text-danger">
           {error}
