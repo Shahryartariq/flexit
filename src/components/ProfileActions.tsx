@@ -12,6 +12,12 @@ const FollowerContext = createContext<{ followers: number; change: (delta: numbe
 /** Shares the follower count between the Follow button and the stats row. */
 export function FollowerProvider({ initial, children }: { initial: number; children: React.ReactNode }) {
   const [followers, setFollowers] = useState(initial);
+  // A newer count from the server replaces ours.
+  const [seen, setSeen] = useState(initial);
+  if (seen !== initial) {
+    setSeen(initial);
+    setFollowers(initial);
+  }
   return (
     <FollowerContext value={{ followers, change: (delta) => setFollowers((n) => Math.max(0, n + delta)) }}>
       {children}
