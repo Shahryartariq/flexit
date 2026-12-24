@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { SKILLS } from "./skills";
 
+// zod tests whether it may generate code, which the Content Security Policy blocks and reports. Don't ask.
+z.config({ jitless: true });
+
 const skillSlugs = SKILLS.map((skill) => skill.slug) as [string, ...string[]];
 
 export const usernameSchema = z
@@ -17,6 +20,8 @@ export function normalizeLink(raw: string): string | null {
   try {
     const url = new URL(withScheme);
     if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    // "mailto:me@example.com" and "https://google.com@evil.example" both end up here.
+    if (url.username || url.password) return null;
     if (!url.hostname.includes(".")) return null;
     const href = url.toString();
     return href.length <= 300 && !/\s/.test(href) ? href : null;
