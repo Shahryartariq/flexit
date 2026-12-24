@@ -1,14 +1,29 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { COMMENT_SELECT, POST_SELECT, type Comment, type Post, type Profile } from "./types";
+import {
+  COMMENT_SELECT,
+  POST_FOLLOWED_SELECT,
+  POST_SELECT,
+  type Comment,
+  type Post,
+  type Profile,
+} from "./types";
 
 export const PAGE_SIZE = 12;
+/** Comments loaded at a time, newest first. */
+export const COMMENTS_PAGE = 200;
+/** Ids per lookup: they travel in the address, which has a length limit. */
+const IDS_PER_REQUEST = 100;
+
+/** Points at the last row already shown; the id settles ties. */
+type Cursor = { created_at: string; id: string };
 
 export type FeedFilter = {
   skill?: string;
-  authorIds?: string[];
   authorId?: string;
-  /** created_at of the last post already shown; loads older ones (latest sort). */
-  before?: string;
+  /** Only flexes by people this person follows. */
+  followedBy?: string;
+  /** The last post already shown; loads older ones (latest sort). */
+  before?: Cursor;
   /** "top": most liked in the last 7 days; pages with `offset`. */
   sort?: FeedSort;
   offset?: number;
@@ -21,7 +36,7 @@ export const TOP_WINDOW_DAYS = 7;
 
 export async function fetchPosts(db: SupabaseClient, filter: FeedFilter = {}): Promise<Post[]> {
   const limit = filter.limit ?? PAGE_SIZE;
-  let query = db.from("posts").select(POST_SELECT);
+  let query = db.from("posts").select(filter.followedBy ? POST_FOLLOWED_SELECT : POST_SELECT);
   if (filter.sort === "top") {
     const since = new Date(Date.now() - TOP_WINDOW_DAYS * 24 * 3600 * 1000).toISOString();
     const offset = filter.offset ?? 0;
@@ -29,17 +44,23 @@ export async function fetchPosts(db: SupabaseClient, filter: FeedFilter = {}): P
       .gte("created_at", since)
       .order("like_count", { ascending: false })
       .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
       .range(offset, offset + limit - 1);
   } else {
-    query = query.order("created_at", { ascending: false }).limit(limit);
-    if (filter.before) query = query.lt("created_at", filter.before);
+    query = query.order("created_at", { ascending: false }).order("id", { ascending: false }).limit(limit);
+    if (filter.before) query = olderThan(query, filter.before);
   }
   if (filter.skill) query = query.eq("skill_slug", filter.skill);
   if (filter.authorId) query = query.eq("author_id", filter.authorId);
-  if (filter.authorIds) query = query.in("author_id", filter.authorIds);
+  if (filter.followedBy) query = query.eq("author.follows.follower_id", filter.followedBy);
   const { data, error } = await query;
   if (error) throw new Error(error.message);
   return (data ?? []) as unknown as Post[];
+}
+
+/** Rows after `cursor` in newest-first order. The first condition lets Postgres use the index. */
+function olderThan<Q extends { lte(column: string, value: string): Q; or(filters: string): Q }>(query: Q, cursor: Cursor) {
+  return query.lte("created_at", cursor.created_at).or(`created_at.lt."${cursor.created_at}",id.lt.${cursor.id}`);
 }
 
 export async function fetchPost(db: SupabaseClient, id: string): Promise<Post | null> {
@@ -49,15 +70,19 @@ export async function fetchPost(db: SupabaseClient, id: string): Promise<Post | 
   return data as unknown as Post | null;
 }
 
-export async function fetchComments(db: SupabaseClient, postId: string): Promise<Comment[]> {
-  const { data, error } = await db
+/** The latest comments on a flex (or the ones before `before`), oldest first for reading. */
+export async function fetchComments(db: SupabaseClient, postId: string, before?: Cursor): Promise<Comment[]> {
+  let query = db
     .from("comments")
     .select(COMMENT_SELECT)
     .eq("post_id", postId)
-    .order("created_at", { ascending: true })
-    .limit(200);
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: false })
+    .limit(COMMENTS_PAGE);
+  if (before) query = olderThan(query, before);
+  const { data, error } = await query;
   if (error) throw new Error(error.message);
-  return (data ?? []) as unknown as Comment[];
+  return ((data ?? []) as unknown as Comment[]).reverse();
 }
 
 export async function fetchProfile(db: SupabaseClient, username: string): Promise<Profile | null> {
@@ -74,14 +99,28 @@ export async function fetchProfile(db: SupabaseClient, username: string): Promis
 
 /** Which of these posts the signed-in user has liked. */
 export async function fetchLikedIds(db: SupabaseClient, userId: string, postIds: string[]) {
-  if (!postIds.length) return new Set<string>();
-  const { data } = await db.from("likes").select("post_id").eq("user_id", userId).in("post_id", postIds);
-  return new Set((data ?? []).map((row) => row.post_id as string));
+  const batches: string[][] = [];
+  for (let i = 0; i < postIds.length; i += IDS_PER_REQUEST) batches.push(postIds.slice(i, i + IDS_PER_REQUEST));
+  const results = await Promise.all(
+    batches.map((ids) => db.from("likes").select("post_id").eq("user_id", userId).in("post_id", ids)),
+  );
+  const liked = new Set<string>();
+  for (const { data, error } of results) {
+    if (error) throw new Error(error.message);
+    for (const row of data ?? []) liked.add(row.post_id as string);
+  }
+  return liked;
 }
 
-export async function fetchFollowingIds(db: SupabaseClient, userId: string) {
-  const { data } = await db.from("follows").select("following_id").eq("follower_id", userId).limit(1000);
-  return (data ?? []).map((row) => row.following_id as string);
+export async function fetchIsFollowing(db: SupabaseClient, userId: string, profileId: string) {
+  const { data, error } = await db
+    .from("follows")
+    .select("following_id")
+    .eq("follower_id", userId)
+    .eq("following_id", profileId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return Boolean(data);
 }
 
 export function isUuid(value: string) {
@@ -90,11 +129,12 @@ export function isUuid(value: string) {
 
 /** Turns a database error into a sentence a person can act on. */
 export function friendlyError(message: string) {
-  if (/flexes an hour|comments every/.test(message)) return message;
+  // Written for people in the database's rate-limit trigger.
+  if (/^Slow down:/.test(message)) return message;
   if (/duplicate key|already exists/.test(message)) return "That's already done.";
   if (/row-level security|permission denied/.test(message)) return "You need to be signed in as the owner to do that.";
   if (/check constraint/.test(message)) return "Something in that form isn't allowed. Check the fields and try again.";
-  if (/Failed to fetch|NetworkError|fetch failed/i.test(message)) return "Couldn't reach the server. Check your connection.";
+  if (/Failed to fetch|NetworkError|fetch failed|Load failed/i.test(message)) return "Couldn't reach the server. Check your connection.";
   return "Something went wrong. Please try again.";
 }
 

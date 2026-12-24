@@ -2,7 +2,7 @@ import "server-only";
 import { cache } from "react";
 import { fetchComments, fetchPost, PAGE_SIZE } from "./queries";
 import { supabasePublic } from "./supabase/public";
-import { POST_SELECT, type Post, type Profile } from "./types";
+import { POST_BY_AUTHOR_SELECT, type Post, type Profile } from "./types";
 
 /** One read per request, shared by generateMetadata, the page and its share image. */
 export const getPost = cache((id: string) => fetchPost(supabasePublic(), id));
@@ -31,7 +31,6 @@ export const getProfilePage = cache(async (raw: string): Promise<ProfilePage | n
   const username = raw.toLowerCase();
   if (!/^[a-z0-9_]{3,20}$/.test(username)) return null;
   const db = supabasePublic();
-  const author = "author:profiles!posts_author_id_fkey!inner(id, username, display_name, avatar_path, headline)";
   const [profile, posts, skills] = await Promise.all([
     db
       .from("profiles")
@@ -42,9 +41,10 @@ export const getProfilePage = cache(async (raw: string): Promise<ProfilePage | n
       .maybeSingle(),
     db
       .from("posts")
-      .select(POST_SELECT.replace(/author:profiles!posts_author_id_fkey\([^)]*\)/, author))
+      .select(POST_BY_AUTHOR_SELECT)
       .eq("author.username", username)
       .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
       .limit(PAGE_SIZE),
     db
       .from("posts")

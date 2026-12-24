@@ -50,9 +50,18 @@ export type Comment = {
   author: Pick<Author, "id" | "username" | "display_name" | "avatar_path">;
 };
 
+const POST_COLUMNS =
+  "id, author_id, skill_slug, title, body, image_path, link, like_count, comment_count, created_at, edited_at, hidden";
+const AUTHOR_COLUMNS = "id, username, display_name, avatar_path, headline";
+
 /** The columns every post query selects, with its author joined in. */
-export const POST_SELECT =
-  "id, author_id, skill_slug, title, body, image_path, link, like_count, comment_count, created_at, edited_at, hidden, author:profiles!posts_author_id_fkey(id, username, display_name, avatar_path, headline)";
+export const POST_SELECT = `${POST_COLUMNS}, author:profiles!posts_author_id_fkey(${AUTHOR_COLUMNS})`;
+
+/** The same, for filtering posts by a column of their author (author.username). */
+export const POST_BY_AUTHOR_SELECT = `${POST_COLUMNS}, author:profiles!posts_author_id_fkey!inner(${AUTHOR_COLUMNS})`;
+
+/** The same, for posts by people someone follows (author.follows.follower_id). */
+export const POST_FOLLOWED_SELECT = `${POST_COLUMNS}, author:profiles!posts_author_id_fkey!inner(${AUTHOR_COLUMNS}, follows!follows_following_id_fkey!inner())`;
 
 export const COMMENT_SELECT =
   "id, post_id, author_id, body, created_at, author:profiles!comments_author_id_fkey(id, username, display_name, avatar_path)";
