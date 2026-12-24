@@ -6,7 +6,7 @@ import { useEffect, useState } from "react";
 import { Avatar } from "./Avatar";
 import { useNow } from "@/lib/clock";
 import { timeAgo } from "@/lib/format";
-import { describe, markAllReadLocally, notificationHref } from "@/lib/notifications";
+import { describe, markReadUpTo, notificationHref, useArrivals } from "@/lib/notifications";
 import { useSession } from "@/lib/session";
 import { supabaseBrowser } from "@/lib/supabase/browser";
 import { toast } from "@/lib/toast";
@@ -18,7 +18,12 @@ export function NotificationList() {
   const session = useSession();
   const router = useRouter();
   const userId = session.status === "signed-in" ? session.user.id : null;
-  const [items, setItems] = useState<Notification[] | null>(null);
+  const [loaded, setLoaded] = useState<{ for: string; items: Notification[] } | null>(null);
+  // The page outlives a sign-out, so never show one person's inbox to the next.
+  const items = loaded && loaded.for === userId ? loaded.items : null;
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const arrivals = useArrivals();
   // Times only render after the list loads in the browser, so no server clock is needed.
   const now = useNow(0);
 
@@ -28,29 +33,47 @@ export function NotificationList() {
 
   useEffect(() => {
     if (!userId) return;
-    const db = supabaseBrowser();
-    void db
+    let active = true;
+    void supabaseBrowser()
       .from("notifications")
       .select(NOTIFICATION_SELECT)
       .eq("recipient_id", userId)
       .order("created_at", { ascending: false })
       .limit(100)
-      .then(async ({ data }) => {
-        setItems((data ?? []) as unknown as Notification[]);
-        // Opening the page marks everything as read.
-        await db.from("notifications").update({ read_at: new Date().toISOString() }).eq("recipient_id", userId).is("read_at", null);
-        markAllReadLocally();
+      .then(({ data, error }) => {
+        if (!active) return;
+        setFailed(Boolean(error));
+        if (error) return;
+        const list = (data ?? []) as unknown as Notification[];
+        setLoaded({ for: userId, items: list });
+        // Seeing them marks them as read; anything newer keeps its badge.
+        if (list.some((n) => !n.read_at)) void markReadUpTo(userId, list[0].created_at);
       });
-  }, [userId]);
+    return () => {
+      active = false;
+    };
+  }, [userId, arrivals, attempt]);
 
   async function clearAll() {
     if (!userId) return;
     const { error } = await supabaseBrowser().from("notifications").delete().eq("recipient_id", userId);
     if (error) toast("Couldn't clear notifications. Try again.", { tone: "error" });
     else {
-      setItems([]);
+      setLoaded({ for: userId, items: [] });
       toast("Notifications cleared");
     }
+  }
+
+  if (items === null && failed) {
+    return (
+      <div className="card flex flex-col items-center gap-3 px-6 py-14 text-center" role="alert">
+        <p className="display text-2xl font-extrabold">Couldn&apos;t load your notifications</p>
+        <p className="max-w-sm text-muted">Check your connection. Nothing was marked as read.</p>
+        <button type="button" className="btn btn-primary" onClick={() => setAttempt((n) => n + 1)}>
+          Try again
+        </button>
+      </div>
+    );
   }
 
   if (items === null) {
@@ -104,7 +127,7 @@ export function NotificationList() {
                   {timeAgo(n.created_at, now)}
                 </time>
               </span>
-              {!n.read_at && <span className="size-2 rounded-full bg-accent" aria-label="New" />}
+              {!n.read_at && <span className="size-2 rounded-full bg-accent" role="img" aria-label="New" />}
             </Link>
           </li>
         ))}
