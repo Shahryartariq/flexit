@@ -1,18 +1,27 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { findSkill } from "@/lib/skills";
+
 const SUPABASE_URL = process.env.FLEXIT_SUPABASE_URL ?? "";
 const SUPABASE_KEY = process.env.FLEXIT_SUPABASE_KEY ?? "";
 const isConfigured = Boolean(SUPABASE_URL && SUPABASE_KEY);
 
 /**
- * Flex and profile pages stream, so once rendering starts the status is 200.
- * This check runs first, so a missing flex or person gets a real 404 (and
+ * Pages stream, so once rendering starts the status is 200. This check runs
+ * first, so a missing flex, person or skill gets a real 404 (and
  * search engines drop dead links). Mixed-case usernames redirect to lowercase.
  * If Supabase is slow or down, the page renders as usual.
  */
 export async function proxy(request: NextRequest) {
-  if (!isConfigured || request.headers.get("next-router-prefetch")) return NextResponse.next();
   const [, kind, raw] = request.nextUrl.pathname.split("/");
-  const value = decodeURIComponent(raw ?? "");
+  let value: string;
+  try {
+    value = decodeURIComponent(raw ?? "");
+  } catch {
+    return missing(request); // Broken escapes, such as /u/%ff.
+  }
+
+  if (kind === "s") return findSkill(value) ? NextResponse.next() : missing(request);
+  if (!isConfigured || request.headers.get("next-router-prefetch")) return NextResponse.next();
 
   if (kind === "u") {
     const username = value.toLowerCase();
@@ -56,5 +65,5 @@ async function rest<T>(path: string, body?: unknown): Promise<T | null> {
 }
 
 export const config = {
-  matcher: ["/p/:id", "/u/:username"],
+  matcher: ["/p/:id", "/u/:username", "/s/:skill"],
 };
