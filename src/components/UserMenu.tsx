@@ -75,7 +75,13 @@ export function UserMenu() {
               <p className="truncate text-muted">@{profile.username}</p>
             </div>
           )}
-          <nav className="flex flex-col pt-1">
+          {/* Pages stay alive in the background, so the menu has to be closed by hand. */}
+          <nav
+            className="flex flex-col pt-1"
+            onClick={() => {
+              if (menu.current) menu.current.open = false;
+            }}
+          >
             {profile && (
               <Link href={`/u/${profile.username}`} className="rounded-lg px-3 py-2 hover:bg-paper">
                 Your profile

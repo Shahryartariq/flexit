@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Avatar } from "./Avatar";
 import { LikeButton } from "./LikeButton";
 import { SkillChip } from "./SkillChip";
-import { count, timeAgo } from "@/lib/format";
+import { count, plural, timeAgo } from "@/lib/format";
 import { publicImageUrl, thumbPath } from "@/lib/images";
 import { getSkill, skillColors } from "@/lib/skills";
 import type { Post } from "@/lib/types";
@@ -35,7 +35,7 @@ export function PostCard({
 }: {
   post: Post;
   liked: boolean;
-  onLike: (liked: boolean) => void;
+  onLike: (liked: boolean, change: number) => void;
   now: number;
   fresh?: boolean;
   /** Above the fold: load the photo right away instead of lazily. */
@@ -105,7 +105,7 @@ export function PostCard({
             <Link
               href={`${href}#comments`}
               className="inline-flex items-center gap-1.5 rounded-full px-2 py-1 font-semibold hover:bg-paper"
-              aria-label={`${post.comment_count} comments`}
+              aria-label={plural(post.comment_count, "comment")}
             >
               <CommentIcon />
               <span className="tabular-nums">{count(post.comment_count)}</span>

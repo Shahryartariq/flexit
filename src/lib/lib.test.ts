@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { count, linkLabel, plural, timeAgo } from "./format";
-import { fitWithin, imagePath, publicImageUrl } from "./images";
+import { fitWithin, imagePath, imageSize, publicImageUrl, thumbPath } from "./images";
 import { safeNext } from "./next-path";
 import { cleanSearch, friendlyError, isUuid } from "./queries";
 import { SKILLS, getSkill, findSkill } from "./skills";
@@ -41,6 +41,13 @@ describe("normalizeLink", () => {
     expect(normalizeLink("not a link")).toBeNull();
     expect(normalizeLink("localhost")).toBeNull();
   });
+  it("rejects email links and addresses that hide the real site", () => {
+    expect(normalizeLink("mailto:me@example.com")).toBeNull();
+    expect(normalizeLink("me@example.com")).toBeNull();
+    expect(normalizeLink("https://google.com@evil.example/login")).toBeNull();
+    expect(normalizeLink("https://user:pass@example.com")).toBeNull();
+    expect(normalizeLink("https://www.youtube.com/@flexit")).toBe("https://www.youtube.com/@flexit");
+  });
   it("treats empty input as no link", () => {
     expect(normalizeLink("   ")).toBeNull();
   });
@@ -58,6 +65,12 @@ describe("postSchema", () => {
   it("needs a known skill and a real title", () => {
     expect(postSchema.safeParse({ ...valid, skill_slug: "" }).success).toBe(false);
     expect(postSchema.safeParse({ ...valid, title: "Hi" }).success).toBe(false);
+  });
+  it("counts title characters like the database, where an emoji is one", () => {
+    expect(postSchema.safeParse({ ...valid, title: "🎸🎸" }).error?.issues[0].message).toMatch(/at least 3/);
+    expect(postSchema.safeParse({ ...valid, title: "🎸🎸🎸" }).success).toBe(true);
+    expect(postSchema.safeParse({ ...valid, title: "x".repeat(100) }).success).toBe(true);
+    expect(postSchema.safeParse({ ...valid, title: "x".repeat(101) }).success).toBe(false);
   });
   it("rejects bad links with a readable message", () => {
     const result = postSchema.safeParse({ ...valid, link: "javascript:alert(1)" });
@@ -95,6 +108,15 @@ describe("format", () => {
     expect(timeAgo("2026-11-13T09:00:00Z", now)).toBe("3 hr. ago");
     expect(timeAgo("2026-11-12T12:00:00Z", now)).toBe("yesterday");
   });
+  it("counts whole units, like a clock", () => {
+    expect(timeAgo("2026-11-13T10:01:00Z", now)).toBe("1 hr. ago");
+    expect(timeAgo("2026-11-11T13:00:00Z", now)).toBe("yesterday");
+    expect(timeAgo("2026-11-13T11:58:30Z", now)).toBe("1 min. ago");
+    expect(timeAgo("2025-11-14T12:00:00Z", now)).toBe("12 mo. ago");
+  });
+  it("never says something will happen in the future", () => {
+    expect(timeAgo("2026-11-13T12:05:00Z", now)).toBe("just now");
+  });
   it("counts compactly", () => {
     expect(count(1234)).toBe("1.2K");
     expect(plural(1, "flex", "flexes")).toBe("1 flex");
@@ -116,6 +138,13 @@ describe("images", () => {
     const dbRule = new RegExp(`^${user}/[A-Za-z0-9_-]{6,40}\\.(webp|jpg|jpeg|png)$`);
     for (let i = 0; i < 50; i += 1) expect(imagePath(user)).toMatch(dbRule);
     expect(imagePath(user, "jpg")).toMatch(dbRule);
+    expect(imagePath(user, "webp", { width: 1600, height: 1600 })).toMatch(dbRule);
+  });
+  it("keeps a photo's size in its name, and copes with names that have none", () => {
+    const path = imagePath("someone", "webp", { width: 1600, height: 1200 });
+    expect(imageSize(path)).toEqual({ width: 1600, height: 1200 });
+    expect(thumbPath(path)).toMatch(/_1600x1200-sm\.webp$/);
+    for (const old of ["someone/abcdef123.webp", "someone/abc_0x10.webp", "", null]) expect(imageSize(old)).toBeUndefined();
   });
   it("returns no URL without a path", () => {
     expect(publicImageUrl("avatars", null)).toBeNull();
@@ -148,6 +177,11 @@ describe("queries helpers", () => {
   });
   it("turns database errors into plain sentences", () => {
     expect(friendlyError("Slow down: you can post 10 flexes an hour.")).toMatch(/10 flexes an hour/);
+    // Every limit in the database reaches the person, whatever it's about.
+    const limits = [...migration.matchAll(/'(Slow down:[^']+)'/g)].map((m) => m[1]);
+    expect(limits.length).toBeGreaterThanOrEqual(5);
+    for (const limit of limits) expect(friendlyError(limit)).toBe(limit);
+    expect(friendlyError("TypeError: Load failed")).toMatch(/connection/);
     expect(friendlyError('new row violates row-level security policy for table "posts"')).toMatch(/signed in/);
     expect(friendlyError("TypeError: Failed to fetch")).toMatch(/connection/);
   });

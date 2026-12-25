@@ -4,9 +4,12 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { GitHubButton } from "./GitHubButton";
+import { PasswordField } from "./PasswordField";
+import { authMessage } from "@/lib/auth-errors";
 import { isConfigured, PASSWORD_RESET } from "@/lib/env";
 import { safeNext } from "@/lib/next-path";
 import { supabaseBrowser } from "@/lib/supabase/browser";
+import { useOnLeave } from "@/lib/use-on-return";
 
 export function SignInForm() {
   const params = useSearchParams();
@@ -16,11 +19,19 @@ export function SignInForm() {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(
-    params.get("error") === "link" ? "That sign-in link has expired. Sign in again." : null,
+    params.get("error") === "link" ? "That link has expired or was already used. Try signing in." : null,
   );
+
+  // The page stays alive in the background: don't leave a password in it.
+  useOnLeave(() => {
+    setPassword("");
+    setBusy(false);
+    setError(null);
+  });
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (busy) return;
     if (!isConfigured) {
       setError("This copy of Flexit isn't connected to Supabase yet.");
       return;
@@ -30,13 +41,10 @@ export function SignInForm() {
     const { error: failure } = await supabaseBrowser().auth.signInWithPassword({ email: email.trim(), password });
     if (failure) {
       setBusy(false);
-      setError(
-        /confirm/i.test(failure.message)
-          ? "Confirm your email first: check your inbox for the link."
-          : "Wrong email or password.",
-      );
+      setError(authMessage(failure, "Couldn't sign you in. Please try again."));
       return;
     }
+    setEmail("");
     router.replace(next);
     router.refresh();
   }
@@ -55,24 +63,20 @@ export function SignInForm() {
           onChange={(e) => setEmail(e.target.value)}
         />
       </label>
-      <label className="flex flex-col gap-1.5 text-sm font-semibold">
-        <span className="flex items-center justify-between">
-          Password
-          {PASSWORD_RESET && (
+      <PasswordField
+        label="Password"
+        aside={
+          PASSWORD_RESET && (
             <Link href="/forgot-password" className="text-xs font-normal text-muted underline hover:text-ink">
               Forgot password?
             </Link>
-          )}
-        </span>
-        <input
-          className="field font-normal"
-          type="password"
-          autoComplete="current-password"
-          required
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-        />
-      </label>
+          )
+        }
+        autoComplete="current-password"
+        required
+        value={password}
+        onChange={(e) => setPassword(e.target.value)}
+      />
       {error && (
         <p role="alert" className="text-sm text-danger">
           {error}

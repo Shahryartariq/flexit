@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { friendlyError } from "@/lib/queries";
 import { supabaseBrowser } from "@/lib/supabase/browser";
 import { toast } from "@/lib/toast";
 
@@ -22,10 +23,14 @@ export function ReportButton({ postId }: { postId: string }) {
     setBusy(true);
     const { error } = await supabaseBrowser().from("reports").insert({ post_id: postId, reason });
     setBusy(false);
+    // On a failure the form stays open, so trying again is one click.
+    if (error && !/duplicate key/.test(error.message)) {
+      toast(friendlyError(error.message), { tone: "error" });
+      return;
+    }
     setOpen(false);
-    if (!error) toast("Thanks. We'll take a look.");
-    else if (/duplicate key/.test(error.message)) toast("You already reported this flex.");
-    else toast("Couldn't send the report. Try again.", { tone: "error" });
+    setReason("");
+    toast(error ? "You already reported this flex." : "Thanks. We'll take a look.");
   }
 
   if (!open) {

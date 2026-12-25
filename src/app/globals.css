@@ -88,6 +88,12 @@ body {
   border-radius: 6px;
 }
 
+/* A text-only flex has its link in a hidden heading, so the whole card shows the focus. */
+.card:has(h3.sr-only a:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 /* Display type: Anybody's width axis gives the logo and headlines their stretch. */
 .display {
   font-family: var(--font-display);

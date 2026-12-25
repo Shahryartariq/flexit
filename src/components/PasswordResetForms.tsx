@@ -3,28 +3,36 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { friendlyError } from "@/lib/queries";
+import { PasswordField } from "./PasswordField";
+import { authMessage } from "@/lib/auth-errors";
 import { useSession } from "@/lib/session";
 import { supabaseBrowser } from "@/lib/supabase/browser";
+import { toast } from "@/lib/toast";
+import { useOnLeave } from "@/lib/use-on-return";
 import { firstIssue, passwordSchema } from "@/lib/validation";
 
-/** Sends the reset link. Always says the same thing, so it can't be used to find accounts. */
+/** Sends the reset link. Says the same whether or not there's an account, so it can't be used to find them. */
 export function ForgotPasswordForm() {
   const [email, setEmail] = useState("");
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useOnLeave(() => {
+    setSent(false);
+    setError(null);
+  });
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (busy) return;
     setBusy(true);
     setError(null);
     const { error: failure } = await supabaseBrowser().auth.resetPasswordForEmail(email.trim(), {
       redirectTo: `${window.location.origin}/auth/callback?next=/reset-password`,
     });
     setBusy(false);
-    if (failure && /rate limit|too many/i.test(failure.message)) {
-      setError("Too many requests. Wait a few minutes and try again.");
+    if (failure) {
+      setError(authMessage(failure, "Couldn't send the link. Please try again."));
       return;
     }
     setSent(true);
@@ -72,6 +80,11 @@ export function ResetPasswordForm() {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useOnLeave(() => {
+    setPassword("");
+    setBusy(false);
+    setError(null);
+  });
 
   if (session.status === "loading") return <div className="skeleton h-40 rounded-xl" />;
   if (session.status === "signed-out") {
@@ -87,31 +100,31 @@ export function ResetPasswordForm() {
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (busy) return;
     const parsed = passwordSchema.safeParse(password);
     if (!parsed.success) return setError(firstIssue(parsed.error));
     setBusy(true);
     setError(null);
     const { error: failure } = await supabaseBrowser().auth.updateUser({ password: parsed.data });
-    setBusy(false);
-    if (failure) return setError(/password/i.test(failure.message) ? failure.message : friendlyError(failure.message));
+    if (failure) {
+      setBusy(false);
+      return setError(authMessage(failure, "Couldn't save your password. Please try again."));
+    }
+    toast("Password saved. You're signed in.");
     router.replace("/");
     router.refresh();
   }
 
   return (
     <form onSubmit={submit} className="flex flex-col gap-4">
-      <label className="flex flex-col gap-1.5 text-sm font-semibold">
-        New password
-        <input
-          className="field font-normal"
-          type="password"
-          autoComplete="new-password"
-          minLength={8}
-          required
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-        />
-      </label>
+      <PasswordField
+        label="New password"
+        autoComplete="new-password"
+        minLength={8}
+        required
+        value={password}
+        onChange={(e) => setPassword(e.target.value)}
+      />
       {error && (
         <p role="alert" className="text-sm text-danger">
           {error}

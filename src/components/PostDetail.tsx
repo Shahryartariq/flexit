@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { RealtimePostgresChangesPayload } from "@supabase/supabase-js";
 import { Avatar } from "./Avatar";
 import { Comments } from "./Comments";
@@ -14,13 +14,14 @@ import { ReportButton } from "./ReportButton";
 import { useNow } from "@/lib/clock";
 import { isConfigured } from "@/lib/env";
 import { fullDate, linkLabel, timeAgo } from "@/lib/format";
-import { publicImageUrl, thumbPath } from "@/lib/images";
-import { fetchLikedIds, friendlyError } from "@/lib/queries";
+import { imageSize, publicImageUrl, thumbPath } from "@/lib/images";
+import { fetchLikedIds, fetchPost, friendlyError } from "@/lib/queries";
 import { useSession } from "@/lib/session";
 import { getSkill, skillColors } from "@/lib/skills";
 import { supabaseBrowser } from "@/lib/supabase/browser";
 import { toast } from "@/lib/toast";
 import type { Comment, Post } from "@/lib/types";
+import { useOnReturn } from "@/lib/use-on-return";
 
 export function PostDetail({
   initialPost,
@@ -35,6 +36,13 @@ export function PostDetail({
   const router = useRouter();
   const now = useNow(serverNow);
   const [post, setPost] = useState(initialPost);
+  // The server sent a newer copy (the page was kept in the background).
+  const [seen, setSeen] = useState(initialPost);
+  if (seen !== initialPost) {
+    setSeen(initialPost);
+    setPost(initialPost);
+  }
+  const [gone, setGone] = useState(false);
   const [liked, setLiked] = useState(false);
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -47,13 +55,37 @@ export function PostDetail({
 
   useEffect(() => {
     if (!userId) return;
-    void fetchLikedIds(supabaseBrowser(), userId, [post.id]).then((ids) => setLiked(ids.has(post.id)));
+    let active = true;
+    fetchLikedIds(supabaseBrowser(), userId, [post.id]).then(
+      (ids) => active && setLiked(ids.has(post.id)),
+      () => {}, // Shown as not liked; liking again is harmless.
+    );
+    return () => {
+      active = false;
+    };
   }, [userId, post.id]);
+
+  // Counts may have moved, or the flex may be gone, while the page wasn't shown.
+  async function catchUp() {
+    try {
+      const latest = await fetchPost(supabaseBrowser(), post.id);
+      if (latest) setPost(latest);
+      else setGone(true);
+    } catch {
+      // Still readable as it was.
+    }
+  }
+  const catchUpRef = useRef(catchUp);
+  useEffect(() => {
+    catchUpRef.current = catchUp;
+  });
+  useOnReturn(() => void catchUp());
 
   // Like and comment counts stay live while the page is open.
   useEffect(() => {
     if (!isConfigured) return;
     const db = supabaseBrowser();
+    let joined = false;
     const channel = db
       .channel(`post-${post.id}-${Math.random().toString(36).slice(2)}`)
       .on(
@@ -64,20 +96,25 @@ export function PostDetail({
           setPost((p) => ({ ...p, like_count: row.like_count, comment_count: row.comment_count }));
         },
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status !== "SUBSCRIBED") return;
+        if (joined) void catchUpRef.current(); // Reconnected: catch up on what was missed.
+        joined = true;
+      });
     return () => {
       void db.removeChannel(channel);
     };
   }, [post.id]);
 
   async function share() {
-    const url = window.location.href;
+    const url = `${window.location.origin}/p/${post.id}`;
     if (navigator.share) {
       try {
         await navigator.share({ title: post.title, url });
         return;
-      } catch {
-        // Fall back to copying when the share sheet is dismissed or unavailable.
+      } catch (e) {
+        if (e instanceof Error && e.name === "AbortError") return; // Closed the share sheet.
+        // Sharing isn't available here: copy the link instead.
       }
     }
     try {
@@ -101,8 +138,21 @@ export function PostDetail({
     }
     if (post.image_path) await db.storage.from("post-images").remove([post.image_path, thumbPath(post.image_path)]);
     toast("Flex deleted");
-    router.push(`/u/${post.author.username}`);
+    // Replaces this page, so Back doesn't return to a flex that's gone.
+    router.replace(`/u/${post.author.username}`);
     router.refresh();
+  }
+
+  if (gone) {
+    return (
+      <div className="card mx-auto flex max-w-xl flex-col items-center gap-3 px-6 py-14 text-center">
+        <h1 className="display text-2xl font-extrabold">This flex isn&apos;t available</h1>
+        <p className="text-muted">It was deleted or hidden since you last saw it.</p>
+        <Link href="/" className="btn btn-primary mt-2">
+          Back to the feed
+        </Link>
+      </div>
+    );
   }
 
   return (
@@ -110,7 +160,13 @@ export function PostDetail({
       <div className="relative bg-paper lg:min-h-[560px]">
         {image ? (
           // eslint-disable-next-line @next/next/no-img-element -- resized to 1600px on upload
-          <img src={image} alt={post.title} className="size-full max-h-[80vh] object-contain lg:max-h-none" />
+          <img
+            src={image}
+            alt={post.title}
+            {...imageSize(post.image_path)}
+            fetchPriority="high"
+            className="h-auto max-h-[80vh] w-full object-contain lg:h-full lg:max-h-none"
+          />
         ) : (
           <div
             className="flex aspect-[4/3] size-full flex-col justify-between p-8 lg:aspect-auto"
@@ -165,8 +221,8 @@ export function PostDetail({
             />
           ) : (
             <>
-          <h1 className="display text-2xl leading-tight font-extrabold sm:text-3xl">{post.title}</h1>
-          {post.body && <p className="text-[1.02rem] whitespace-pre-line">{post.body}</p>}
+          <h1 className="display text-2xl leading-tight font-extrabold break-words sm:text-3xl">{post.title}</h1>
+          {post.body && <p className="text-[1.02rem] break-words whitespace-pre-line">{post.body}</p>}
           {post.link && (
             <a
               href={post.link}
@@ -184,10 +240,10 @@ export function PostDetail({
             <LikeButton
               postId={post.id}
               likes={post.like_count}
-              liked={liked}
-              onChange={(value) => {
+              liked={liked && userId !== null}
+              onChange={(value, change) => {
                 setLiked(value);
-                setPost((p) => ({ ...p, like_count: Math.max(0, p.like_count + (value ? 1 : -1)) }));
+                setPost((p) => ({ ...p, like_count: Math.max(0, p.like_count + change) }));
               }}
             />
             <button type="button" onClick={() => void share()} className="rounded-full px-3 py-1 font-semibold hover:bg-paper">
@@ -218,7 +274,13 @@ export function PostDetail({
           )}
         </div>
 
-        <Comments postId={post.id} postAuthorId={post.author_id} initialComments={initialComments} now={now} />
+        <Comments
+          postId={post.id}
+          postAuthorId={post.author_id}
+          total={post.comment_count}
+          initialComments={initialComments}
+          now={now}
+        />
       </div>
     </article>
   );

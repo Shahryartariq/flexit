@@ -43,6 +43,7 @@ export default async function SkillPage({ params }: Props) {
         </p>
       </header>
       <SkillBar active={skill.slug} />
+      <h2 className="sr-only">{skill.name} flexes</h2>
       <Suspense fallback={<FeedSkeleton />}>
         <SkillFeed slug={skill.slug} name={skill.name} />
       </Suspense>

@@ -1,24 +1,38 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { RealtimePostgresChangesPayload } from "@supabase/supabase-js";
 import { PostCard } from "./PostCard";
 import { useNow } from "@/lib/clock";
 import { isConfigured } from "@/lib/env";
-import { fetchFollowingIds, fetchLikedIds, fetchPost, fetchPosts, PAGE_SIZE, type FeedSort } from "@/lib/queries";
+import { mergeNewest } from "@/lib/merge";
+import {
+  fetchIsFollowing,
+  fetchLikedIds,
+  fetchPost,
+  fetchPosts,
+  friendlyError,
+  PAGE_SIZE,
+  type FeedSort,
+} from "@/lib/queries";
 import { useSession } from "@/lib/session";
 import { supabaseBrowser } from "@/lib/supabase/browser";
 import type { Post } from "@/lib/types";
+import { useOnReturn } from "@/lib/use-on-return";
 
 type Tab = "everyone" | "following";
+
+/** A flex that arrived live and waits behind the "new" button. */
+type Waiting = { post: Post; followed: boolean };
 
 type PostRow = Pick<Post, "id" | "author_id" | "skill_slug" | "like_count" | "comment_count">;
 
 /**
  * The live grid of flexes. Starts with what the server rendered, then keeps
  * itself current over Supabase Realtime: new posts wait behind a "show" pill,
- * like and comment counts update in place, deleted posts disappear.
+ * like and comment counts update in place, deleted posts disappear. Coming back
+ * to the page or reconnecting fetches whatever was missed.
  */
 export function Feed({
   initialPosts,
@@ -46,48 +60,65 @@ export function Feed({
 }) {
   const session = useSession();
   const now = useNow(serverNow);
+  const panelId = useId();
   const userId = session.status === "signed-in" ? session.user.id : null;
 
   const [tab, setTab] = useState<Tab>("everyone");
   const [sort, setSort] = useState<FeedSort>("latest");
   const [posts, setPosts] = useState(initialPosts);
-  const [pending, setPending] = useState<Post[]>([]);
+  const [waiting, setWaiting] = useState<Waiting[]>([]);
   const [fresh, setFresh] = useState<Set<string>>(() => new Set());
-  const [liked, setLiked] = useState<Set<string>>(() => new Set());
   const [hasMore, setHasMore] = useState(pageable && initialPosts.length === PAGE_SIZE);
   const [loading, setLoading] = useState(false);
-  const [followingIds, setFollowingIds] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const checkedLikes = useRef(new Set<string>());
+  const [liked, setLike] = useLikes(userId, posts);
   const sentinel = useRef<HTMLDivElement>(null);
+  /** Goes up with every full load, so answers to an older request are ignored. */
+  const turn = useRef(0);
 
-  const followingSet = useMemo(() => new Set(followingIds ?? []), [followingIds]);
-  const filter = useMemo(
-    () => ({
-      skill,
-      authorId,
-      authorIds: tab === "following" ? (followingIds ?? []) : undefined,
-      sort,
-    }),
-    [skill, authorId, tab, followingIds, sort],
-  );
+  function showNewest(list: Post[], newest: Post[]) {
+    if (!pageable) {
+      setPosts(newest);
+      return;
+    }
+    const merged = mergeNewest(list, newest, PAGE_SIZE);
+    setPosts(merged.posts);
+    if (merged.more !== null) setHasMore(merged.more);
+    setWaiting((all) => all.filter((w) => !newest.some((p) => p.id === w.post.id)));
+  }
 
-  // Which of the visible posts has the signed-in person liked?
+  // The server sent a newer page: this feed was kept in the background, or something called refresh().
+  const [seen, setSeen] = useState(initialPosts);
+  if (seen !== initialPosts) {
+    setSeen(initialPosts);
+    if (tab === "everyone" && sort === "latest") showNewest(posts, initialPosts);
+  }
+
+  const filter = { skill, authorId, sort, followedBy: tab === "following" && userId ? userId : undefined };
+
+  /** Fetches the first page again without disturbing what's on screen. */
+  async function catchUp() {
+    if (!isConfigured || !live) return;
+    const started = turn.current;
+    try {
+      const newest = await fetchPosts(supabaseBrowser(), filter);
+      if (started !== turn.current) return;
+      if (sort === "latest") showNewest(current.current.posts, newest);
+      else {
+        setPosts(newest);
+        setHasMore(pageable && newest.length === PAGE_SIZE);
+      }
+    } catch {
+      // Nothing was asked for, so there's nothing to report: the old list stays.
+    }
+  }
+  useOnReturn(() => void catchUp());
+
+  // What the live connection needs to know, without reconnecting when it changes.
+  const current = useRef({ posts, userId, showTabs, catchUp });
   useEffect(() => {
-    if (!userId) return;
-    const unchecked = posts.map((p) => p.id).filter((id) => !checkedLikes.current.has(id));
-    if (!unchecked.length) return;
-    for (const id of unchecked) checkedLikes.current.add(id);
-    void fetchLikedIds(supabaseBrowser(), userId, unchecked).then((ids) => {
-      if (ids.size) setLiked((current) => new Set([...current, ...ids]));
-    });
-  }, [posts, userId]);
-
-  // Forget likes when the person signs out (or switches account).
-  useEffect(() => {
-    checkedLikes.current = new Set();
-    return () => setLiked(new Set());
-  }, [userId]);
+    current.current = { posts, userId, showTabs, catchUp };
+  });
 
   // Live updates.
   useEffect(() => {
@@ -95,17 +126,24 @@ export function Feed({
     const db = supabaseBrowser();
     const channel = db.channel(`feed-${skill ?? "all"}-${authorId ?? "everyone"}-${Math.random().toString(36).slice(2)}`);
     const serverFilter = skill ? `skill_slug=eq.${skill}` : authorId ? `author_id=eq.${authorId}` : undefined;
+    let joined = false;
+
+    async function add(row: PostRow) {
+      const me = current.current.showTabs ? current.current.userId : null;
+      const [post, followed] = await Promise.all([
+        fetchPost(db, row.id),
+        me ? fetchIsFollowing(db, me, row.author_id) : false,
+      ]);
+      if (post) setWaiting((list) => (list.some((w) => w.post.id === post.id) ? list : [{ post, followed }, ...list]));
+    }
 
     channel
       .on(
         "postgres_changes",
         { event: "INSERT", schema: "public", table: "posts", filter: serverFilter },
         (payload: RealtimePostgresChangesPayload<PostRow>) => {
-          const row = payload.new as PostRow;
-          void fetchPost(db, row.id).then((post) => {
-            if (!post) return;
-            setPending((list) => (list.some((p) => p.id === post.id) ? list : [post, ...list]));
-          });
+          // A flex that can't be read right now turns up with the next catch-up.
+          add(payload.new as PostRow).catch(() => {});
         },
       )
       .on(
@@ -113,12 +151,10 @@ export function Feed({
         { event: "UPDATE", schema: "public", table: "posts", filter: serverFilter },
         (payload: RealtimePostgresChangesPayload<PostRow>) => {
           const row = payload.new as PostRow;
-          const patch = (list: Post[]) =>
-            list.map((p) =>
-              p.id === row.id ? { ...p, like_count: row.like_count, comment_count: row.comment_count } : p,
-            );
-          setPosts(patch);
-          setPending(patch);
+          const patch = (p: Post) =>
+            p.id === row.id ? { ...p, like_count: row.like_count, comment_count: row.comment_count } : p;
+          setPosts((list) => list.map(patch));
+          setWaiting((list) => list.map((w) => ({ ...w, post: patch(w.post) })));
         },
       )
       .on(
@@ -128,56 +164,56 @@ export function Feed({
           const id = (payload.old as Partial<PostRow>).id;
           if (!id) return;
           setPosts((list) => list.filter((p) => p.id !== id));
-          setPending((list) => list.filter((p) => p.id !== id));
+          setWaiting((list) => list.filter((w) => w.post.id !== id));
         },
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status !== "SUBSCRIBED") return;
+        if (joined) void current.current.catchUp();
+        joined = true;
+      });
 
     return () => {
       void db.removeChannel(channel);
     };
   }, [skill, authorId, live]);
 
-  const visiblePending =
-    sort === "top" ? [] : tab === "following" ? pending.filter((p) => followingSet.has(p.author_id)) : pending;
+  const visibleWaiting = sort === "top" ? [] : waiting.filter((w) => tab === "everyone" || w.followed).map((w) => w.post);
 
-  function showPending() {
-    const ids = new Set(visiblePending.map((p) => p.id));
+  function showWaiting() {
+    const ids = new Set(visibleWaiting.map((p) => p.id));
     setFresh(ids);
-    setPosts((list) => [...visiblePending, ...list.filter((p) => !ids.has(p.id))]);
-    setPending((list) => list.filter((p) => !ids.has(p.id)));
+    setPosts((list) => [...visibleWaiting, ...list.filter((p) => !ids.has(p.id))]);
+    setWaiting((list) => list.filter((w) => !ids.has(w.post.id)));
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   async function reload(nextTab: Tab, nextSort: FeedSort) {
-    if ((nextTab === tab && nextSort === sort) || loading) return;
+    const mine = ++turn.current; // The last pick wins, however slow the ones before it are.
     setError(null);
+    if (nextTab === tab && nextSort === sort) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
-      const db = supabaseBrowser();
-      let ids = followingIds;
-      if (nextTab === "following" && userId && ids === null) {
-        ids = await fetchFollowingIds(db, userId);
-        setFollowingIds(ids);
-      }
-      const list =
-        nextTab === "following" && (!ids || ids.length === 0)
-          ? []
-          : await fetchPosts(db, {
-              skill,
-              authorId,
-              sort: nextSort,
-              authorIds: nextTab === "following" ? (ids ?? []) : undefined,
-            });
+      const list = await fetchPosts(supabaseBrowser(), {
+        skill,
+        authorId,
+        sort: nextSort,
+        followedBy: nextTab === "following" && userId ? userId : undefined,
+      });
+      if (mine !== turn.current) return;
       setTab(nextTab);
       setSort(nextSort);
       setPosts(list);
       setFresh(new Set());
+      setWaiting((all) => all.filter((w) => !list.some((p) => p.id === w.post.id)));
       setHasMore(pageable && list.length === PAGE_SIZE);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Couldn't load the feed.");
+      if (mine === turn.current) setError(friendlyError(e instanceof Error ? e.message : String(e)));
     } finally {
-      setLoading(false);
+      if (mine === turn.current) setLoading(false);
     }
   }
 
@@ -194,32 +230,34 @@ export function Feed({
     if (lastUser.current === userId) return;
     const wasSignedIn = lastUser.current !== null;
     lastUser.current = userId;
-    if (wasSignedIn) {
-      setFollowingIds(null);
-      if (tab === "following") void reloadRef.current("everyone", sort);
-    }
+    if (!wasSignedIn) return;
+    setWaiting((list) => list.map((w) => ({ ...w, followed: false })));
+    if (tab === "following") void reloadRef.current("everyone", sort);
   }, [userId, tab, sort]);
 
   async function loadMore() {
     const last = posts.at(-1);
     if (!last || loading) return;
+    const mine = turn.current;
     setLoading(true);
     setError(null);
     try {
       const more = await fetchPosts(
         supabaseBrowser(),
-        sort === "top" ? { ...filter, offset: posts.length } : { ...filter, before: last.created_at },
+        sort === "top" ? { ...filter, offset: posts.length } : { ...filter, before: last },
       );
+      if (mine !== turn.current) return;
       setPosts((list) => [...list, ...more.filter((p) => !list.some((q) => q.id === p.id))]);
       setHasMore(more.length === PAGE_SIZE);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Couldn't load more.");
+      if (mine === turn.current) setError(friendlyError(e instanceof Error ? e.message : String(e)));
     } finally {
-      setLoading(false);
+      if (mine === turn.current) setLoading(false);
     }
   }
 
-  // Load the next page when the bottom of the grid scrolls into view.
+  // Load the next page when the bottom of the grid scrolls into view. Watching
+  // again after each page keeps going on screens taller than one page.
   useEffect(() => {
     const node = sentinel.current;
     if (!node || !hasMore) return;
@@ -231,21 +269,23 @@ export function Feed({
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, [hasMore]);
+  }, [hasMore, posts.length]);
 
-  function setLike(post: Post, isLiked: boolean) {
-    setLiked((current) => {
-      const next = new Set(current);
-      if (isLiked) next.add(post.id);
-      else next.delete(post.id);
-      return next;
-    });
+  function like(post: Post, isLiked: boolean, change: number) {
+    setLike(post.id, isLiked);
     // Count changes arrive over Realtime too; this keeps the click instant.
     setPosts((list) =>
-      list.map((p) =>
-        p.id === post.id ? { ...p, like_count: Math.max(0, p.like_count + (isLiked ? 1 : -1)) } : p,
-      ),
+      list.map((p) => (p.id === post.id ? { ...p, like_count: Math.max(0, p.like_count + change) } : p)),
     );
+  }
+
+  function onTabKey(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+    const other = event.currentTarget.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="false"]:not(:disabled)');
+    if (!other) return;
+    event.preventDefault();
+    other.focus();
+    other.click();
   }
 
   return (
@@ -253,7 +293,7 @@ export function Feed({
       {(showTabs || showSort) && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           {showTabs ? (
-            <div className="flex items-center gap-2" role="tablist" aria-label="Whose flexes">
+            <div className="flex items-center gap-2" role="tablist" aria-label="Whose flexes" onKeyDown={onTabKey}>
               {(["everyone", "following"] as const).map((name) => {
                 const disabled = name === "following" && !userId;
                 return (
@@ -261,7 +301,10 @@ export function Feed({
                     key={name}
                     type="button"
                     role="tab"
+                    id={`${panelId}-${name}`}
                     aria-selected={tab === name}
+                    aria-controls={panelId}
+                    tabIndex={tab === name ? 0 : -1}
                     disabled={disabled}
                     title={disabled ? "Sign in to see people you follow" : undefined}
                     onClick={() => void reload(name, sort)}
@@ -293,10 +336,10 @@ export function Feed({
         </div>
       )}
 
-      {visiblePending.length > 0 && (
+      {visibleWaiting.length > 0 && (
         <div className="sticky top-20 z-20 flex justify-center">
-          <button type="button" onClick={showPending} className="btn btn-primary rise-in shadow-card">
-            ↑ {visiblePending.length} new {visiblePending.length === 1 ? "flex" : "flexes"}
+          <button type="button" onClick={showWaiting} className="btn btn-primary rise-in shadow-card">
+            ↑ {visibleWaiting.length} new {visibleWaiting.length === 1 ? "flex" : "flexes"}
           </button>
         </div>
       )}
@@ -307,52 +350,114 @@ export function Feed({
         </p>
       )}
 
-      {posts.length === 0 ? (
-        sort === "top" ? (
-          <div className="card px-6 py-12 text-center">
-            <p className="display text-xl font-bold">Nothing in the last 7 days yet.</p>
-            <p className="mt-2 text-muted">Switch to Latest to see older flexes.</p>
-          </div>
-        ) : tab === "following" ? (
-          <div className="card px-6 py-12 text-center">
-            <p className="display text-xl font-bold">Nothing from people you follow yet.</p>
-            <p className="mt-2 text-muted">Follow makers from their profile to fill this tab.</p>
-          </div>
+      <div
+        id={panelId}
+        className="flex flex-col gap-5"
+        aria-busy={loading}
+        {...(showTabs ? { role: "tabpanel", "aria-labelledby": `${panelId}-${tab}` } : {})}
+      >
+        {posts.length === 0 ? (
+          sort === "top" ? (
+            <div className="card px-6 py-12 text-center">
+              <p className="display text-xl font-bold">Nothing in the last 7 days yet.</p>
+              <p className="mt-2 text-muted">Switch to Latest to see older flexes.</p>
+            </div>
+          ) : tab === "following" ? (
+            <div className="card px-6 py-12 text-center">
+              <p className="display text-xl font-bold">Nothing from people you follow yet.</p>
+              <p className="mt-2 text-muted">Follow makers from their profile to fill this tab.</p>
+            </div>
+          ) : (
+            empty
+          )
         ) : (
-          empty
-        )
-      ) : (
-        <ul className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3" data-testid="feed">
-          {posts.map((post, index) => (
-            <li key={post.id} className="flex">
-              <div className="flex w-full">
-                <PostCardSlot
-                  post={post}
-                  priority={index < 3}
-                  liked={liked.has(post.id)}
-                  onLike={(value) => setLike(post, value)}
-                  now={now}
-                  fresh={fresh.has(post.id)}
-                />
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
+          <ul className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3" data-testid="feed">
+            {posts.map((post, index) => (
+              <li key={post.id} className="flex">
+                <div className="flex w-full">
+                  <PostCardSlot
+                    post={post}
+                    priority={index < 3}
+                    liked={liked.has(post.id)}
+                    onLike={(value, change) => like(post, value, change)}
+                    now={now}
+                    fresh={fresh.has(post.id)}
+                  />
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
 
-      {hasMore && posts.length > 0 && (
-        <div ref={sentinel} className="flex justify-center">
-          <button type="button" className="btn btn-ghost" onClick={() => void loadMore()} disabled={loading}>
-            {loading ? "Loading…" : "Load more"}
-          </button>
-        </div>
-      )}
-      {!hasMore && posts.length > PAGE_SIZE && (
-        <p className="text-center text-sm text-muted">You&apos;re all caught up.</p>
-      )}
+        {hasMore && posts.length > 0 && (
+          <div ref={sentinel} className="flex justify-center">
+            <button type="button" className="btn btn-ghost" onClick={() => void loadMore()} disabled={loading}>
+              {loading ? "Loading…" : "Load more"}
+            </button>
+          </div>
+        )}
+        {!hasMore && posts.length > PAGE_SIZE && (
+          <p className="text-center text-sm text-muted">You&apos;re all caught up.</p>
+        )}
+      </div>
     </div>
   );
 }
+
+/**
+ * Which of these posts the signed-in person has liked. Checks again when the
+ * page comes back from the background, and never mixes two accounts.
+ */
+function useLikes(userId: string | null, posts: Post[]) {
+  const [likes, setLikes] = useState<{ userId: string | null; ids: Set<string> }>({ userId: null, ids: new Set() });
+  const checked = useRef(new Set<string>());
+  /** Clicked here, so this page knows better than an answer that was on its way. */
+  const clicked = useRef(new Set<string>());
+
+  useEffect(() => {
+    checked.current = new Set();
+    clicked.current = new Set();
+  }, [userId]);
+
+  useEffect(() => {
+    if (!userId) return;
+    const unchecked = posts.map((p) => p.id).filter((id) => !checked.current.has(id));
+    if (!unchecked.length) return;
+    const asked = checked.current;
+    for (const id of unchecked) asked.add(id);
+    fetchLikedIds(supabaseBrowser(), userId, unchecked).then(
+      (found) => {
+        const answered = unchecked.filter((id) => !clicked.current.has(id));
+        setLikes((state) => {
+          const ids = new Set(state.userId === userId ? state.ids : []);
+          for (const id of answered) {
+            if (found.has(id)) ids.add(id);
+            else ids.delete(id);
+          }
+          return { userId, ids };
+        });
+      },
+      () => {
+        // Ask again with the next change to the list.
+        for (const id of unchecked) asked.delete(id);
+      },
+    );
+  }, [posts, userId]);
+
+  function setLike(id: string, isLiked: boolean) {
+    clicked.current.add(id);
+    setLikes((state) => {
+      const ids = new Set(state.userId === userId ? state.ids : []);
+      if (isLiked) ids.add(id);
+      else ids.delete(id);
+      return { userId, ids };
+    });
+  }
+
+  return [likes.userId === userId ? likes.ids : NONE, setLike] as const;
+}
+
+const NONE: ReadonlySet<string> = new Set();
 
 function PostCardSlot(props: React.ComponentProps<typeof PostCard>) {
   return (

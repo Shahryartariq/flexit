@@ -1,12 +1,13 @@
 import type { Metadata, Viewport } from "next";
 import localFont from "next/font/local";
 import Link from "next/link";
+import { preconnect } from "react-dom";
 import { Analytics } from "@/components/Analytics";
 import { Logo } from "@/components/Logo";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Toaster } from "@/components/Toaster";
 import { UserMenu } from "@/components/UserMenu";
-import { SITE_URL } from "@/lib/env";
+import { SITE_URL, SUPABASE_URL } from "@/lib/env";
 import { THEME_SCRIPT } from "@/lib/theme-script";
 import "./globals.css";
 
@@ -45,6 +46,10 @@ export const viewport: Viewport = {
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+  if (SUPABASE_URL) {
+    preconnect(SUPABASE_URL); // Photos
+    preconnect(SUPABASE_URL, { crossOrigin: "anonymous" }); // The session check and live updates
+  }
   return (
     <html lang="en" className={`${display.variable} ${body.variable}`} suppressHydrationWarning>
       <head>

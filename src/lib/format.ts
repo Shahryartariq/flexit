@@ -9,13 +9,14 @@ const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
 
 const relative = new Intl.RelativeTimeFormat("en", { numeric: "auto", style: "short" });
 
-/** "5 min. ago", "yesterday", "3 wk. ago". Under a minute is "just now". */
+/**
+ * "5 min. ago", "yesterday", "3 wk. ago", counting whole units like a clock does.
+ * Under a minute is "just now", and so is the future: that's only a device clock running behind.
+ */
 export function timeAgo(iso: string, now: number = Date.now()) {
-  const seconds = Math.round((new Date(iso).getTime() - now) / 1000);
-  const abs = Math.abs(seconds);
-  if (abs < 60) return "just now";
+  const seconds = (now - new Date(iso).getTime()) / 1000;
   for (const [unit, size] of UNITS) {
-    if (abs >= size) return relative.format(Math.round(seconds / size), unit);
+    if (seconds >= size) return relative.format(-Math.floor(seconds / size), unit);
   }
   return "just now";
 }

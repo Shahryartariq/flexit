@@ -27,12 +27,25 @@ export function fitWithin(width: number, height: number, max: number) {
   return { width: Math.round(width * scale), height: Math.round(height * scale) };
 }
 
-/** Random, URL-safe file name inside the user's own folder. */
-export function imagePath(userId: string, extension: "webp" | "jpg" = "webp") {
+/**
+ * Random, URL-safe file name inside the user's own folder. The photo's size is
+ * part of the name ("abc_1600x1200.webp"), so pages can make room for it.
+ */
+export function imagePath(
+  userId: string,
+  extension: "webp" | "jpg" = "webp",
+  size?: { width: number; height: number },
+) {
   const bytes = new Uint8Array(12);
   crypto.getRandomValues(bytes);
   const id = Array.from(bytes, (b) => b.toString(36).padStart(2, "0")).join("").slice(0, 20);
-  return `${userId}/${id}.${extension}`;
+  return `${userId}/${id}${size ? `_${size.width}x${size.height}` : ""}.${extension}`;
+}
+
+/** The size `imagePath` put in the name; nothing for photos from before it did. */
+export function imageSize(path: string | null | undefined) {
+  const match = path?.match(/_([1-9]\d{0,4})x([1-9]\d{0,4})\.\w+$/);
+  return match ? { width: Number(match[1]), height: Number(match[2]) } : undefined;
 }
 
 export const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;

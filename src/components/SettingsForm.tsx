@@ -4,11 +4,14 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { Avatar } from "./Avatar";
+import { PasswordField } from "./PasswordField";
+import { authMessage } from "@/lib/auth-errors";
 import { compressImage } from "@/lib/compress";
 import { ACCEPTED_TYPES, imagePath, MAX_UPLOAD_BYTES } from "@/lib/images";
 import { friendlyError } from "@/lib/queries";
 import { refreshProfile, signOut, useSession } from "@/lib/session";
 import { supabaseBrowser } from "@/lib/supabase/browser";
+import { useOnLeave } from "@/lib/use-on-return";
 import { firstIssue, passwordSchema, profileSchema } from "@/lib/validation";
 
 export function SettingsForm() {
@@ -19,10 +22,35 @@ export function SettingsForm() {
     if (session.status === "signed-out") router.replace("/sign-in?next=/settings");
   }, [session.status, router]);
 
+  if (session.status === "signed-in" && !session.profile && session.profileFailed) {
+    return <ProfileFailed />;
+  }
   if (session.status !== "signed-in" || !session.profile) {
     return <div className="card skeleton h-[480px]" aria-label="Loading" />;
   }
   return <Editor key={session.profile.id} />;
+}
+
+function ProfileFailed() {
+  const [busy, setBusy] = useState(false);
+  return (
+    <div className="card flex flex-col items-center gap-3 px-6 py-14 text-center" role="alert">
+      <p className="display text-2xl font-extrabold">Couldn&apos;t load your profile</p>
+      <p className="max-w-sm text-muted">Check your connection and try again.</p>
+      <button
+        type="button"
+        className="btn btn-primary"
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          await refreshProfile();
+          setBusy(false);
+        }}
+      >
+        {busy ? "Trying…" : "Try again"}
+      </button>
+    </div>
+  );
 }
 
 function Editor() {
@@ -37,11 +65,13 @@ function Editor() {
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  useOnLeave(() => setMessage(null));
   if (!profile || session.status !== "signed-in") return null;
   const userId = session.user.id;
 
   async function save(event: React.FormEvent) {
     event.preventDefault();
+    if (busy) return;
     const parsed = profileSchema.safeParse(form);
     if (!parsed.success) {
       setMessage({ kind: "error", text: firstIssue(parsed.error) });
@@ -85,10 +115,28 @@ function Editor() {
       await refreshProfile();
       setMessage({ kind: "ok", text: "Photo updated." });
     } catch (e) {
-      setMessage({ kind: "error", text: friendlyError(e instanceof Error ? e.message : String(e)) });
+      const text = e instanceof Error ? e.message : String(e);
+      setMessage({ kind: "error", text: /that image|this browser/i.test(text) ? text : friendlyError(text) });
     } finally {
       setBusy(null);
     }
+  }
+
+  async function removeAvatar() {
+    const path = profile?.avatar_path;
+    if (!path) return;
+    setBusy("Removing photo…");
+    setMessage(null);
+    const db = supabaseBrowser();
+    const { error } = await db.from("profiles").update({ avatar_path: null }).eq("id", userId);
+    if (error) {
+      setMessage({ kind: "error", text: friendlyError(error.message) });
+    } else {
+      await db.storage.from("avatars").remove([path]);
+      await refreshProfile();
+      setMessage({ kind: "ok", text: "Photo removed." });
+    }
+    setBusy(null);
   }
 
   return (
@@ -97,9 +145,16 @@ function Editor() {
         <div className="flex items-center gap-5">
           <Avatar name={profile.display_name} username={profile.username} path={profile.avatar_path} size="lg" />
           <div className="flex flex-col gap-2">
-            <button type="button" className="btn btn-ghost" onClick={() => fileInput.current?.click()} disabled={Boolean(busy)}>
-              Change photo
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="btn btn-ghost" onClick={() => fileInput.current?.click()} disabled={Boolean(busy)}>
+                Change photo
+              </button>
+              {profile.avatar_path && (
+                <button type="button" className="btn btn-ghost" onClick={() => void removeAvatar()} disabled={Boolean(busy)}>
+                  Remove photo
+                </button>
+              )}
+            </div>
             <input
               ref={fileInput}
               type="file"
@@ -191,14 +246,19 @@ function Editor() {
   );
 }
 
-/** Checks the current password, then sets a new one. */
+/** Checks the current password, sets a new one, and signs out everywhere else. */
 function ChangePassword({ email }: { email: string }) {
   const [form, setForm] = useState({ current: "", next: "", repeat: "" });
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  useOnLeave(() => {
+    setForm({ current: "", next: "", repeat: "" });
+    setMessage(null);
+  });
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (busy) return;
     const parsed = passwordSchema.safeParse(form.next);
     if (!parsed.success) return setMessage({ kind: "error", text: firstIssue(parsed.error) });
     if (form.next !== form.repeat) return setMessage({ kind: "error", text: "The new passwords don't match." });
@@ -209,28 +269,28 @@ function ChangePassword({ email }: { email: string }) {
     const check = await auth.signInWithPassword({ email, password: form.current });
     if (check.error) {
       setBusy(false);
-      return setMessage({ kind: "error", text: "Your current password isn't right." });
+      const wrong = check.error.code === "invalid_credentials";
+      return setMessage({ kind: "error", text: wrong ? "Your current password isn't right." : authMessage(check.error) });
     }
     const { error } = await auth.updateUser({ password: parsed.data });
+    if (error) {
+      setBusy(false);
+      return setMessage({ kind: "error", text: authMessage(error, "Couldn't change your password. Please try again.") });
+    }
     setBusy(false);
-    if (error) return setMessage({ kind: "error", text: /password/i.test(error.message) ? error.message : friendlyError(error.message) });
     setForm({ current: "", next: "", repeat: "" });
     setMessage({ kind: "ok", text: "Password changed." });
   }
 
   const field = (key: keyof typeof form, label: string, autoComplete: string) => (
-    <label className="flex flex-col gap-1.5 text-sm font-semibold">
-      {label}
-      <input
-        className="field font-normal"
-        type="password"
-        autoComplete={autoComplete}
-        required
-        minLength={key === "current" ? undefined : 8}
-        value={form[key]}
-        onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))}
-      />
-    </label>
+    <PasswordField
+      label={label}
+      autoComplete={autoComplete}
+      required
+      minLength={key === "current" ? undefined : 8}
+      value={form[key]}
+      onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))}
+    />
   );
 
   return (
@@ -265,6 +325,10 @@ function DeleteAccount({ userId, username }: { userId: string; username: string 
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useOnLeave(() => {
+    setConfirm("");
+    setError(null);
+  });
 
   async function remove() {
     setBusy(true);

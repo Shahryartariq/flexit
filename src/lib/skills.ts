@@ -33,7 +33,7 @@ export function skillColors(slug: string) {
   const { hue } = getSkill(slug);
   return {
     background: `light-dark(oklch(0.93 0.06 ${hue}), oklch(0.31 0.07 ${hue}))`,
-    strong: `light-dark(oklch(0.52 0.17 ${hue}), oklch(0.62 0.16 ${hue}))`,
+    strong: `light-dark(oklch(0.52 0.17 ${hue}), oklch(0.52 0.16 ${hue}))`,
     ink: `light-dark(oklch(0.3 0.08 ${hue}), oklch(0.92 0.05 ${hue}))`,
   };
 }

@@ -2,10 +2,14 @@
 
 import { useState } from "react";
 import { GITHUB_SIGN_IN } from "@/lib/env";
+import { authMessage } from "@/lib/auth-errors";
 import { supabaseBrowser } from "@/lib/supabase/browser";
+import { toast } from "@/lib/toast";
+import { useOnLeave } from "@/lib/use-on-return";
 
 export function GitHubButton({ next }: { next: string }) {
   const [busy, setBusy] = useState(false);
+  useOnLeave(() => setBusy(false));
   if (!GITHUB_SIGN_IN) return null;
   return (
     <>
@@ -15,10 +19,13 @@ export function GitHubButton({ next }: { next: string }) {
         disabled={busy}
         onClick={async () => {
           setBusy(true);
-          await supabaseBrowser().auth.signInWithOAuth({
+          const { error } = await supabaseBrowser().auth.signInWithOAuth({
             provider: "github",
             options: { redirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(next)}` },
           });
+          if (!error) return; // The browser is on its way to GitHub.
+          setBusy(false);
+          toast(authMessage(error, "Couldn't open GitHub. Please try again."), { tone: "error" });
         }}
       >
         <svg viewBox="0 0 16 16" className="size-4" aria-hidden="true" fill="currentColor">

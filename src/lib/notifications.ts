@@ -9,6 +9,8 @@ import { toast } from "./toast";
 import { NOTIFICATION_SELECT, type Notification } from "./types";
 
 let unread = 0;
+/** Goes up with every notification that arrives live, so an open inbox knows to reload. */
+let arrivals = 0;
 let watching: string | null = null;
 let channel: RealtimeChannel | null = null;
 const listeners = new Set<() => void>();
@@ -31,12 +33,12 @@ export function notificationHref(n: Pick<Notification, "kind" | "actor" | "post_
 }
 
 async function refresh(userId: string) {
-  const { count } = await supabaseBrowser()
+  const { count, error } = await supabaseBrowser()
     .from("notifications")
     .select("id", { count: "exact", head: true })
     .eq("recipient_id", userId)
     .is("read_at", null);
-  if (watching === userId) set(count ?? 0);
+  if (watching === userId && !error) set(count ?? 0);
 }
 
 function watch(userId: string | null) {
@@ -48,12 +50,14 @@ function watch(userId: string | null) {
   set(0);
   if (!userId || !isConfigured) return;
   void refresh(userId);
+  let joined = false;
   channel = db
     .channel(`inbox-${userId}-${Math.random().toString(36).slice(2)}`)
     .on(
       "postgres_changes",
       { event: "INSERT", schema: "public", table: "notifications", filter: `recipient_id=eq.${userId}` },
       (payload) => {
+        arrivals += 1;
         set(unread + 1);
         const id = (payload.new as { id: string }).id;
         void db
@@ -68,7 +72,20 @@ function watch(userId: string | null) {
           });
       },
     )
-    .subscribe();
+    .subscribe((status) => {
+      if (status !== "SUBSCRIBED") return;
+      // Back after a dropped connection: catch up on what was missed.
+      if (joined) {
+        arrivals += 1;
+        void refresh(userId);
+      }
+      joined = true;
+    });
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
 }
 
 /** Unread notification count for the signed-in person, kept live over Realtime. */
@@ -79,15 +96,28 @@ export function useUnreadCount() {
     watch(userId);
   }, [userId]);
   return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
+    subscribe,
     () => unread,
     () => 0,
   );
 }
 
-export function markAllReadLocally() {
-  set(0);
+/** Changes whenever a notification arrives, for lists that need to reload. */
+export function useArrivals() {
+  return useSyncExternalStore(
+    subscribe,
+    () => arrivals,
+    () => 0,
+  );
+}
+
+/** Marks everything up to `newest` as read, then recounts (something may have arrived since). */
+export async function markReadUpTo(userId: string, newest: string) {
+  const { error } = await supabaseBrowser()
+    .from("notifications")
+    .update({ read_at: new Date().toISOString() })
+    .eq("recipient_id", userId)
+    .is("read_at", null)
+    .lte("created_at", newest);
+  if (!error) await refresh(userId);
 }
